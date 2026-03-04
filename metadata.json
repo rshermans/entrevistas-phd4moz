@@ -1,0 +1,5 @@
+{
+  "name": "PhD4Moz Interview Manager",
+  "description": "A lightweight tool to schedule student interviews, upload transcripts, and use AI to automatically extract gains, difficulties, and suggestions.",
+  "requestFramePermissions": []
+}
