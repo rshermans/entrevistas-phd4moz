@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { Search, Filter, Calendar, CheckCircle2, Clock, ChevronRight, Plus, Edit, Trash2, X } from 'lucide-react';
+import { Search, Filter, Calendar, CheckCircle2, Clock, ChevronRight, Plus, Edit, Trash2, X, Copy, ExternalLink, Video, Download } from 'lucide-react';
 
 interface Interview {
   id: number;
@@ -16,12 +16,20 @@ interface Interview {
 export default function AdminDashboard() {
   const [interviews, setInterviews] = useState<Interview[]>([]);
   const [loading, setLoading] = useState(true);
-  const [windowSettings, setWindowSettings] = useState({ window_start: '', window_end: '' });
+  const [windowSettings, setWindowSettings] = useState({ 
+    window_start: '', 
+    window_end: '', 
+    meet_link: '',
+    google_connected: false 
+  });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState('Todos');
   const navigate = useNavigate();
 
   // Modal state
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<number | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [formData, setFormData] = useState({
     name: '',
@@ -57,11 +65,23 @@ export default function AdminDashboard() {
       .then((data) => {
         setWindowSettings({
           window_start: data.window_start || '',
-          window_end: data.window_end || ''
+          window_end: data.window_end || '',
+          meet_link: data.meet_link || '',
+          google_connected: data.google_connected || false
         });
       })
       .catch((err) => console.error('Error fetching settings:', err));
   };
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'GOOGLE_AUTH_SUCCESS') {
+        fetchSettings();
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, []);
 
   useEffect(() => {
     const token = localStorage.getItem('adminToken');
@@ -116,21 +136,26 @@ export default function AdminDashboard() {
     setIsModalOpen(true);
   };
 
-  const handleDelete = async (id: number) => {
-    if (!confirm('Tem certeza que deseja excluir esta entrevista?')) return;
+  const handleDelete = async () => {
+    console.log('handleDelete called for ID:', deleteConfirmId);
+    if (deleteConfirmId === null) return;
     const token = localStorage.getItem('adminToken');
     try {
-      const res = await fetch(`/api/interviews/${id}`, {
+      const res = await fetch(`/api/interviews/${deleteConfirmId}`, {
         method: 'DELETE',
         headers: { 'Authorization': `Bearer ${token}` }
       });
+      console.log('Delete response status:', res.status);
       if (res.ok) {
         fetchInterviews();
+        setDeleteConfirmId(null);
       } else {
-        alert('Erro ao excluir entrevista.');
+        const errorData = await res.json();
+        console.error('Delete error data:', errorData);
+        alert(`Erro ao excluir entrevista: ${errorData.error || 'Erro desconhecido'}`);
       }
     } catch (err) {
-      console.error(err);
+      console.error('Delete fetch error:', err);
       alert('Erro ao excluir entrevista.');
     }
   };
@@ -189,9 +214,94 @@ export default function AdminDashboard() {
     }
   };
 
+  const handleConnectGoogle = async () => {
+    const token = localStorage.getItem('adminToken');
+    try {
+      const res = await fetch('/api/auth/google/url', {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const { url } = await res.json();
+      window.open(url, 'google_auth', 'width=600,height=700');
+    } catch (err) {
+      console.error('Error getting Google auth URL:', err);
+    }
+  };
+
+  const handleCopyLink = (link: string) => {
+    navigator.clipboard.writeText(link);
+    alert('Link copiado para a área de transferência!');
+  };
+
+  const handleExportCSV = () => {
+    if (interviews.length === 0) return;
+
+    const headers = ['ID', 'Nome', 'Email', 'Data Agendada', 'Tópico', 'Estado'];
+    const csvRows = [
+      headers.join(','),
+      ...interviews.map(i => [
+        i.id,
+        `"${i.name.replace(/"/g, '""')}"`,
+        `"${i.email.replace(/"/g, '""')}"`,
+        format(new Date(i.scheduled_at), 'yyyy-MM-dd HH:mm'),
+        `"${(i.topic || '').replace(/"/g, '""')}"`,
+        `"${i.status.replace(/"/g, '""')}"`
+      ].join(','))
+    ];
+
+    const csvString = csvRows.join('\n');
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `entrevistas_phd4moz_${format(new Date(), 'yyyy-MM-dd')}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const toggleStatus = async (interview: Interview) => {
+    const newStatus = (interview.status === 'Concluída' || interview.status === 'Analisada') 
+      ? 'Entrevista Marcada' 
+      : 'Concluída';
+    const token = localStorage.getItem('adminToken');
+    try {
+      const res = await fetch(`/api/interviews/${interview.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ ...interview, status: newStatus })
+      });
+      if (res.ok) {
+        fetchInterviews();
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
   if (loading) {
     return <div className="flex justify-center items-center h-64">A carregar dashboard...</div>;
   }
+
+  const filteredInterviews = interviews
+    .filter(interview => {
+      const matchesSearch = interview.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
+                            interview.email.toLowerCase().includes(searchTerm.toLowerCase());
+      const matchesStatus = statusFilter === 'Todos' || interview.status === statusFilter;
+      return matchesSearch && matchesStatus;
+    })
+    .sort((a, b) => {
+      const isDoneA = a.status === 'Concluída' || a.status === 'Analisada' || a.status === 'Cancelada';
+      const isDoneB = b.status === 'Concluída' || b.status === 'Analisada' || b.status === 'Cancelada';
+      
+      if (isDoneA && !isDoneB) return 1;
+      if (!isDoneA && isDoneB) return -1;
+      
+      return new Date(a.scheduled_at).getTime() - new Date(b.scheduled_at).getTime();
+    });
 
   return (
     <div className="space-y-6 relative">
@@ -200,49 +310,102 @@ export default function AdminDashboard() {
           <h1 className="text-2xl font-bold text-stone-900">Dashboard de Entrevistas</h1>
           <p className="text-sm text-stone-500 mt-1">Acompanhamento dos estudantes CORE do programa PhD4Moz.</p>
         </div>
-        <button
-          onClick={openCreateModal}
-          className="inline-flex items-center px-4 py-2 border border-transparent rounded-xl shadow-sm text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500 transition-colors"
-        >
-          <Plus className="w-4 h-4 mr-2" />
-          Nova Entrevista
-        </button>
+        <div className="flex gap-3">
+          <button
+            onClick={handleExportCSV}
+            className="inline-flex items-center px-4 py-2 border border-stone-300 rounded-xl shadow-sm text-sm font-medium text-stone-700 bg-white hover:bg-stone-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500 transition-colors"
+          >
+            <Download className="w-4 h-4 mr-2" />
+            Exportar CSV
+          </button>
+          <button
+            onClick={openCreateModal}
+            className="inline-flex items-center px-4 py-2 border border-transparent rounded-xl shadow-sm text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500 transition-colors"
+          >
+            <Plus className="w-4 h-4 mr-2" />
+            Nova Entrevista
+          </button>
+        </div>
       </div>
 
       <div className="bg-white shadow-sm rounded-2xl border border-stone-200 p-6">
         <h2 className="text-lg font-semibold text-stone-900 mb-4 flex items-center">
           <Calendar className="w-5 h-5 mr-2 text-emerald-600" />
-          Janela de Agendamento
+          Configurações Gerais
         </h2>
-        <form onSubmit={handleSaveSettings} className="flex flex-col sm:flex-row gap-4 items-end">
-          <div className="flex-1">
-            <label className="block text-sm font-medium text-stone-700 mb-1">Data de Início</label>
-            <input
-              type="date"
-              required
-              value={windowSettings.window_start}
-              onChange={(e) => setWindowSettings({ ...windowSettings, window_start: e.target.value })}
-              className="w-full rounded-xl border-stone-300 shadow-sm focus:border-emerald-500 focus:ring-emerald-500 px-3 py-2 border sm:text-sm"
-            />
+        <form onSubmit={handleSaveSettings} className="space-y-4">
+          <div className="flex flex-col sm:flex-row gap-4 items-end">
+            <div className="flex-1">
+              <label className="block text-sm font-medium text-stone-700 mb-1">Data de Início</label>
+              <input
+                type="date"
+                required
+                value={windowSettings.window_start}
+                onChange={(e) => setWindowSettings({ ...windowSettings, window_start: e.target.value })}
+                className="w-full rounded-xl border-stone-300 shadow-sm focus:border-emerald-500 focus:ring-emerald-500 px-3 py-2 border sm:text-sm"
+              />
+            </div>
+            <div className="flex-1">
+              <label className="block text-sm font-medium text-stone-700 mb-1">Data de Fim</label>
+              <input
+                type="date"
+                required
+                value={windowSettings.window_end}
+                onChange={(e) => setWindowSettings({ ...windowSettings, window_end: e.target.value })}
+                className="w-full rounded-xl border-stone-300 shadow-sm focus:border-emerald-500 focus:ring-emerald-500 px-3 py-2 border sm:text-sm"
+              />
+            </div>
           </div>
-          <div className="flex-1">
-            <label className="block text-sm font-medium text-stone-700 mb-1">Data de Fim</label>
-            <input
-              type="date"
-              required
-              value={windowSettings.window_end}
-              onChange={(e) => setWindowSettings({ ...windowSettings, window_end: e.target.value })}
-              className="w-full rounded-xl border-stone-300 shadow-sm focus:border-emerald-500 focus:ring-emerald-500 px-3 py-2 border sm:text-sm"
-            />
+          <div className="flex flex-col sm:flex-row gap-4 items-end">
+            <div className="flex-1">
+              <label className="block text-sm font-medium text-stone-700 mb-1">Link do Google Meet</label>
+              <input
+                type="url"
+                required
+                value={windowSettings.meet_link}
+                onChange={(e) => setWindowSettings({ ...windowSettings, meet_link: e.target.value })}
+                placeholder="https://meet.google.com/..."
+                className="w-full rounded-xl border-stone-300 shadow-sm focus:border-emerald-500 focus:ring-emerald-500 px-3 py-2 border sm:text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="px-4 py-2 border border-transparent rounded-xl shadow-sm text-sm font-medium text-white bg-stone-800 hover:bg-stone-900 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-stone-900 transition-colors disabled:opacity-50 h-[42px]"
+            >
+              {savingSettings ? 'A guardar...' : 'Guardar Configurações'}
+            </button>
           </div>
-          <button
-            type="submit"
-            disabled={savingSettings}
-            className="px-4 py-2 border border-transparent rounded-xl shadow-sm text-sm font-medium text-white bg-stone-800 hover:bg-stone-900 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-stone-900 transition-colors disabled:opacity-50"
-          >
-            {savingSettings ? 'A guardar...' : 'Guardar Janela'}
-          </button>
         </form>
+
+        <div className="mt-8 pt-8 border-t border-stone-200">
+          <h4 className="text-sm font-semibold text-stone-900 mb-4">Integrações</h4>
+          <div className="flex items-center justify-between p-4 bg-stone-50 rounded-2xl border border-stone-200">
+            <div className="flex items-center">
+              <div className="w-10 h-10 bg-white rounded-xl border border-stone-200 flex items-center justify-center mr-4">
+                <Calendar className="w-6 h-6 text-blue-600" />
+              </div>
+              <div>
+                <p className="text-sm font-medium text-stone-900">Google Calendar</p>
+                <p className="text-xs text-stone-500">Sincronizar entrevistas automaticamente com o seu calendário.</p>
+              </div>
+            </div>
+            {windowSettings.google_connected ? (
+              <div className="flex items-center text-emerald-600 text-sm font-medium">
+                <CheckCircle2 className="w-4 h-4 mr-1" />
+                Conectado
+              </div>
+            ) : (
+              <button
+                onClick={handleConnectGoogle}
+                className="inline-flex items-center px-3 py-1.5 border border-stone-300 shadow-sm text-xs font-medium rounded-lg text-stone-700 bg-white hover:bg-stone-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500 transition-colors"
+              >
+                <ExternalLink className="w-3 h-3 mr-1" />
+                Conectar
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       <div className="bg-white shadow-sm rounded-2xl border border-stone-200 overflow-hidden">
@@ -253,14 +416,26 @@ export default function AdminDashboard() {
             </div>
             <input
               type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
               className="block w-full pl-10 pr-3 py-2 border border-stone-300 rounded-xl leading-5 bg-white placeholder-stone-500 focus:outline-none focus:placeholder-stone-400 focus:ring-1 focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm transition-colors"
-              placeholder="Pesquisar estudantes..."
+              placeholder="Pesquisar por nome ou email..."
             />
           </div>
-          <button className="inline-flex items-center px-4 py-2 border border-stone-300 rounded-xl shadow-sm text-sm font-medium text-stone-700 bg-white hover:bg-stone-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500 transition-colors">
-            <Filter className="h-4 w-4 mr-2 text-stone-400" />
-            Filtrar
-          </button>
+          <div className="flex items-center space-x-2 w-full sm:w-auto">
+            <Filter className="h-4 w-4 text-stone-400" />
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="block w-full sm:w-auto pl-3 pr-10 py-2 text-base border-stone-300 focus:outline-none focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm rounded-xl border bg-white"
+            >
+              <option value="Todos">Todos os Estados</option>
+              <option value="Entrevista Marcada">Entrevista Marcada</option>
+              <option value="Analisada">Analisada</option>
+              <option value="Concluída">Concluída</option>
+              <option value="Cancelada">Cancelada</option>
+            </select>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -282,65 +457,108 @@ export default function AdminDashboard() {
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-stone-200">
-              {interviews.length === 0 ? (
+              {filteredInterviews.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="px-6 py-12 text-center text-stone-500">
-                    Nenhuma entrevista agendada ainda.
+                    Nenhuma entrevista encontrada.
                   </td>
                 </tr>
               ) : (
-                interviews.map((interview) => (
-                  <tr key={interview.id} className="hover:bg-stone-50 transition-colors">
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      <div className="flex items-center">
-                        <div className="h-10 w-10 rounded-full bg-emerald-100 flex items-center justify-center text-emerald-700 font-bold text-lg">
-                          {interview.name.charAt(0)}
+                filteredInterviews.map((interview) => {
+                  const isDone = interview.status === 'Concluída' || interview.status === 'Analisada' || interview.status === 'Cancelada';
+                  return (
+                    <tr key={interview.id} className={`transition-colors ${isDone ? 'bg-stone-50/50 opacity-60 grayscale-[0.5]' : 'hover:bg-stone-50'}`}>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        <div className="flex items-center">
+                          <button 
+                            onClick={() => toggleStatus(interview)}
+                            className={`mr-4 w-6 h-6 rounded-lg border-2 flex items-center justify-center transition-all ${isDone ? 'bg-emerald-500 border-emerald-500 text-white' : 'border-stone-300 hover:border-emerald-500 text-transparent'}`}
+                            title={isDone ? "Marcar como pendente" : "Marcar como concluída"}
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                          </button>
+                          <div className={`h-10 w-10 rounded-full flex items-center justify-center font-bold text-lg ${isDone ? 'bg-stone-200 text-stone-500' : 'bg-emerald-100 text-emerald-700'}`}>
+                            {interview.name.charAt(0)}
+                          </div>
+                          <div className="ml-4">
+                            <div className={`text-sm font-medium ${isDone ? 'text-stone-500 line-through' : 'text-stone-900'}`}>{interview.name}</div>
+                            <div className="text-sm text-stone-500">{interview.email}</div>
+                          </div>
                         </div>
-                        <div className="ml-4">
-                          <div className="text-sm font-medium text-stone-900">{interview.name}</div>
-                          <div className="text-sm text-stone-500">{interview.email}</div>
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        <div className={`text-sm flex items-center ${isDone ? 'text-stone-400' : 'text-stone-900'}`}>
+                          <Calendar className={`w-4 h-4 mr-2 ${isDone ? 'text-stone-300' : 'text-stone-400'}`} />
+                          {format(new Date(interview.scheduled_at), "dd 'de' MMMM, yyyy 'às' HH:mm", { locale: ptBR })}
                         </div>
-                      </div>
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      <div className="text-sm text-stone-900 flex items-center">
-                        <Calendar className="w-4 h-4 mr-2 text-stone-400" />
-                        {format(new Date(interview.scheduled_at), "dd 'de' MMMM, yyyy 'às' HH:mm", { locale: ptBR })}
-                      </div>
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      {getStatusBadge(interview.status)}
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-3">
-                      <Link
-                        to={`/admin/interview/${interview.id}`}
-                        className="text-emerald-600 hover:text-emerald-900 inline-flex items-center"
-                        title="Ver Detalhes"
-                      >
-                        <ChevronRight className="w-5 h-5" />
-                      </Link>
-                      <button
-                        onClick={() => openEditModal(interview)}
-                        className="text-blue-600 hover:text-blue-900 inline-flex items-center"
-                        title="Editar"
-                      >
-                        <Edit className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => handleDelete(interview.id)}
-                        className="text-red-600 hover:text-red-900 inline-flex items-center"
-                        title="Excluir"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        {getStatusBadge(interview.status)}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-3">
+                        {windowSettings.meet_link && (
+                          <button
+                            onClick={() => handleCopyLink(windowSettings.meet_link)}
+                            className={`inline-flex items-center ${isDone ? 'text-stone-300 hover:text-stone-400' : 'text-stone-400 hover:text-stone-600'}`}
+                            title="Copiar Link do Meet"
+                          >
+                            <Copy className="w-4 h-4" />
+                          </button>
+                        )}
+                        <Link
+                          to={`/admin/interview/${interview.id}`}
+                          className={`inline-flex items-center ${isDone ? 'text-stone-300 hover:text-stone-400' : 'text-emerald-600 hover:text-emerald-900'}`}
+                          title="Ver Detalhes"
+                        >
+                          <ChevronRight className="w-5 h-5" />
+                        </Link>
+                        <button
+                          onClick={() => openEditModal(interview)}
+                          className={`inline-flex items-center ${isDone ? 'text-stone-300 hover:text-stone-400' : 'text-blue-600 hover:text-blue-900'}`}
+                          title="Editar"
+                        >
+                          <Edit className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => setDeleteConfirmId(interview.id)}
+                          className={`inline-flex items-center ${isDone ? 'text-stone-300 hover:text-red-400' : 'text-red-600 hover:text-red-900'}`}
+                          title="Excluir"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       </div>
+
+      {/* Delete Confirmation Modal */}
+      {deleteConfirmId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto overflow-x-hidden bg-black/50 p-4">
+          <div className="relative w-full max-w-sm bg-white rounded-2xl shadow-xl p-6">
+            <h3 className="text-lg font-bold text-stone-900 mb-2">Excluir Entrevista</h3>
+            <p className="text-stone-600 mb-6">Tem certeza que deseja excluir esta entrevista? Esta ação não pode ser desfeita.</p>
+            <div className="flex justify-end gap-3">
+              <button
+                onClick={() => setDeleteConfirmId(null)}
+                className="px-4 py-2 text-sm font-medium text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-xl transition-colors"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={handleDelete}
+                className="px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-xl transition-colors"
+              >
+                Excluir
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal */}
       {isModalOpen && (

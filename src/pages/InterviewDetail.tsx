@@ -3,6 +3,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { ArrowLeft, Upload, Bot, CheckCircle2, AlertCircle, Lightbulb, FileText, Calendar, User, Mail, MessageSquare } from 'lucide-react';
+import { GoogleGenAI, Type } from '@google/genai';
 
 interface Interview {
   id: number;
@@ -79,31 +80,91 @@ export default function InterviewDetail() {
   };
 
   const handleAnalyze = async () => {
+    if (!interview || !interview.transcript) return;
+    
     const token = localStorage.getItem('adminToken');
     setAnalyzing(true);
     try {
-      const response = await fetch(`/api/interviews/${id}/analyze`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`
+      const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
+      if (!apiKey) {
+        throw new Error('Chave de API Gemini não encontrada no ambiente.');
+      }
+
+      const ai = new GoogleGenAI({ apiKey });
+      const prompt = `
+        Analise a seguinte transcrição de uma entrevista com um estudante do programa PhD4Moz.
+        Extraia e resuma as seguintes informações de forma clara e concisa:
+        1. Ganhos referidos pelo aluno (O que o aluno sente que ganhou com o programa).
+        2. Principais dificuldades atuais (Quais os desafios que o aluno está a enfrentar).
+        3. Sugestões para o futuro (O que o aluno sugere para melhorar o programa ou a sua experiência).
+
+        Transcrição:
+        ${interview.transcript}
+      `;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-3-flash-preview',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              gains: {
+                type: Type.STRING,
+                description: 'Resumo dos ganhos referidos pelo aluno.'
+              },
+              difficulties: {
+                type: Type.STRING,
+                description: 'Resumo das principais dificuldades atuais.'
+              },
+              suggestions: {
+                type: Type.STRING,
+                description: 'Resumo das sugestões para o futuro.'
+              }
+            },
+            required: ['gains', 'difficulties', 'suggestions']
+          }
         }
       });
-      const data = await response.json();
-      if (response.ok) {
+
+      const resultText = response.text;
+      if (!resultText) {
+        throw new Error('Nenhuma resposta recebida da IA.');
+      }
+
+      const analysis = JSON.parse(resultText);
+
+      // Save analysis to backend
+      const saveResponse = await fetch(`/api/interviews/${id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          gains: analysis.gains,
+          difficulties: analysis.difficulties,
+          suggestions: analysis.suggestions,
+          status: 'Analisada'
+        })
+      });
+
+      if (saveResponse.ok) {
         setInterview((prev) => prev ? {
           ...prev,
-          gains: data.analysis.gains,
-          difficulties: data.analysis.difficulties,
-          suggestions: data.analysis.suggestions,
+          gains: analysis.gains,
+          difficulties: analysis.difficulties,
+          suggestions: analysis.suggestions,
           status: 'Analisada'
         } : null);
-        alert('Análise concluída com sucesso!');
+        alert('Análise concluída e salva com sucesso!');
       } else {
-        alert('Erro na análise: ' + (data.error || 'Desconhecido'));
+        throw new Error('Erro ao salvar os resultados da análise no servidor.');
       }
-    } catch (error) {
-      console.error(error);
-      alert('Erro ao analisar transcrição.');
+    } catch (error: any) {
+      console.error('Erro na análise:', error);
+      alert('Erro na análise: ' + (error.message || 'Erro desconhecido'));
     } finally {
       setAnalyzing(false);
     }

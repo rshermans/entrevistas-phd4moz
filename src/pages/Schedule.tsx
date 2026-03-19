@@ -13,7 +13,7 @@ export default function Schedule() {
   });
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
-  const [windowSettings, setWindowSettings] = useState({ window_start: '', window_end: '' });
+  const [windowSettings, setWindowSettings] = useState({ window_start: '', window_end: '', meet_link: '' });
 
   useEffect(() => {
     fetch('/api/settings/window')
@@ -21,7 +21,8 @@ export default function Schedule() {
       .then((data) => {
         setWindowSettings({
           window_start: data.window_start || '',
-          window_end: data.window_end || ''
+          window_end: data.window_end || '',
+          meet_link: data.meet_link || ''
         });
       })
       .catch((err) => console.error('Error fetching settings:', err));
@@ -63,10 +64,26 @@ export default function Schedule() {
           <Calendar className="w-8 h-8" />
         </div>
         <h2 className="text-2xl font-bold text-stone-900 mb-2">Entrevista Agendada!</h2>
-        <p className="text-stone-600 mb-8">
+        <p className="text-stone-600 mb-6">
           Obrigado, {formData.name}. A sua entrevista foi agendada com sucesso.
           Enviámos um email de confirmação para {formData.email}.
         </p>
+        
+        {windowSettings.meet_link && (
+          <div className="bg-stone-50 border border-stone-200 rounded-xl p-4 mb-8 text-left">
+            <h3 className="text-sm font-semibold text-stone-900 mb-2">Link da Reunião (Google Meet)</h3>
+            <a 
+              href={windowSettings.meet_link} 
+              target="_blank" 
+              rel="noopener noreferrer"
+              className="text-emerald-600 hover:text-emerald-700 font-medium break-all"
+            >
+              {windowSettings.meet_link}
+            </a>
+            <p className="text-xs text-stone-500 mt-2">Guarde este link para aceder à entrevista no dia e hora marcados.</p>
+          </div>
+        )}
+
         <button
           onClick={() => {
             setSuccess(false);
@@ -84,7 +101,12 @@ export default function Schedule() {
     <div className="max-w-2xl mx-auto bg-white rounded-2xl shadow-sm border border-stone-200 overflow-hidden">
       <div className="bg-emerald-700 px-6 py-8 text-white">
         <h1 className="text-3xl font-bold tracking-tight mb-2">Agendar Entrevista</h1>
-        <p className="text-emerald-100">Programa PhD4Moz - Acompanhamento de Estudantes CORE</p>
+        <p className="text-emerald-100 mb-4">Programa PhD4Moz - Acompanhamento de Estudantes CORE</p>
+        <div className="bg-emerald-800/50 rounded-xl p-4 text-sm text-emerald-50 leading-relaxed border border-emerald-600/50">
+          Bem-vindo! Utilize este formulário para agendar a sua entrevista de acompanhamento. 
+          Esta conversa tem como objetivo entender os seus ganhos, as dificuldades que está a enfrentar e recolher sugestões para melhorar o programa PhD4Moz. 
+          Escolha a data e hora que lhe for mais conveniente.
+        </div>
       </div>
       
       <form onSubmit={handleSubmit} className="p-6 space-y-6">

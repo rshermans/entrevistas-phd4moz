@@ -1,8 +1,10 @@
+import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import pkg from 'pg';
 const { Pool } = pkg;
-import { GoogleGenAI, Type } from '@google/genai';
+import { Resend } from 'resend';
+import { google } from 'googleapis';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -11,6 +13,14 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = 3000;
+
+const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
+
+const oauth2Client = new google.auth.OAuth2(
+  process.env.GOOGLE_CLIENT_ID,
+  process.env.GOOGLE_CLIENT_SECRET,
+  `${process.env.APP_URL}/api/auth/google/callback`
+);
 
 app.use(express.json());
 
@@ -45,6 +55,7 @@ const initDb = async () => {
       
       INSERT INTO settings (key, value) VALUES ('window_start', '2026-03-05') ON CONFLICT DO NOTHING;
       INSERT INTO settings (key, value) VALUES ('window_end', '2026-03-12') ON CONFLICT DO NOTHING;
+      INSERT INTO settings (key, value) VALUES ('meet_link', 'https://meet.google.com/tkc-tdfn-vyg') ON CONFLICT DO NOTHING;
     `);
     console.log('Database initialized successfully');
   } catch (err) {
@@ -78,8 +89,13 @@ const requireAdmin = (req: express.Request, res: express.Response, next: express
 // Settings Endpoints
 app.get('/api/settings/window', async (req, res) => {
   try {
-    const result = await pool.query("SELECT key, value FROM settings WHERE key IN ('window_start', 'window_end')");
+    const result = await pool.query("SELECT key, value FROM settings WHERE key IN ('window_start', 'window_end', 'meet_link')");
     const settings = result.rows.reduce((acc, row) => ({ ...acc, [row.key]: row.value }), {});
+    
+    // Check if Google Calendar is connected
+    const googleTokens = await pool.query("SELECT value FROM settings WHERE key = 'google_access_token'");
+    settings.google_connected = !!googleTokens.rows[0]?.value;
+    
     res.json(settings);
   } catch (error) {
     console.error('Error fetching settings:', error);
@@ -87,11 +103,60 @@ app.get('/api/settings/window', async (req, res) => {
   }
 });
 
+// Google OAuth Endpoints
+app.get('/api/auth/google/url', requireAdmin, (req, res) => {
+  const url = oauth2Client.generateAuthUrl({
+    access_type: 'offline',
+    scope: ['https://www.googleapis.com/auth/calendar.events'],
+    prompt: 'consent'
+  });
+  res.json({ url });
+});
+
+app.get('/api/auth/google/callback', async (req, res) => {
+  const { code } = req.query;
+  try {
+    const { tokens } = await oauth2Client.getToken(code as string);
+    
+    // Store tokens in database
+    await pool.query("INSERT INTO settings (key, value) VALUES ('google_access_token', $1) ON CONFLICT (key) DO UPDATE SET value = $1", [tokens.access_token]);
+    if (tokens.refresh_token) {
+      await pool.query("INSERT INTO settings (key, value) VALUES ('google_refresh_token', $1) ON CONFLICT (key) DO UPDATE SET value = $1", [tokens.refresh_token]);
+    }
+    if (tokens.expiry_date) {
+      await pool.query("INSERT INTO settings (key, value) VALUES ('google_expiry_date', $1) ON CONFLICT (key) DO UPDATE SET value = $1", [tokens.expiry_date.toString()]);
+    }
+
+    res.send(`
+      <html>
+        <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #f5f5f4;">
+          <div style="text-align: center; background: white; padding: 2rem; border-radius: 1rem; shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);">
+            <h2 style="color: #059669;">Google Calendar Conectado!</h2>
+            <p>Esta janela fechará automaticamente.</p>
+            <script>
+              if (window.opener) {
+                window.opener.postMessage({ type: 'GOOGLE_AUTH_SUCCESS' }, '*');
+                window.close();
+              }
+            </script>
+          </div>
+        </body>
+      </html>
+    `);
+  } catch (error) {
+    console.error('Error in Google callback:', error);
+    res.status(500).send('Erro na autenticação com o Google.');
+  }
+});
+
 app.put('/api/settings/window', requireAdmin, async (req, res) => {
-  const { window_start, window_end } = req.body;
+  const { window_start, window_end, meet_link } = req.body;
   try {
     await pool.query("UPDATE settings SET value = $1 WHERE key = 'window_start'", [window_start]);
     await pool.query("UPDATE settings SET value = $1 WHERE key = 'window_end'", [window_end]);
+    if (meet_link !== undefined) {
+      await pool.query("UPDATE settings SET value = $1 WHERE key = 'meet_link'", [meet_link]);
+    }
     res.json({ success: true });
   } catch (error) {
     console.error('Error updating settings:', error);
@@ -110,7 +175,87 @@ app.post('/api/interviews', async (req, res) => {
       'INSERT INTO interviews (name, email, scheduled_at, topic) VALUES ($1, $2, $3, $4) RETURNING id',
       [name, email, scheduled_at, topic || null]
     );
-    res.json({ id: result.rows[0].id, status: 'Entrevista Marcada' });
+    const interviewId = result.rows[0].id;
+
+    // Create Google Calendar Event if connected
+    try {
+      const tokenResult = await pool.query("SELECT key, value FROM settings WHERE key IN ('google_access_token', 'google_refresh_token', 'google_expiry_date')");
+      const tokens = tokenResult.rows.reduce((acc, row) => ({ ...acc, [row.key]: row.value }), {});
+      
+      if (tokens.google_access_token) {
+        const auth = new google.auth.OAuth2(
+          process.env.GOOGLE_CLIENT_ID,
+          process.env.GOOGLE_CLIENT_SECRET
+        );
+        auth.setCredentials({
+          access_token: tokens.google_access_token,
+          refresh_token: tokens.google_refresh_token,
+          expiry_date: tokens.google_expiry_date ? parseInt(tokens.google_expiry_date) : undefined
+        });
+
+        const calendar = google.calendar({ version: 'v3', auth });
+        const startTime = new Date(scheduled_at);
+        const endTime = new Date(startTime.getTime() + 30 * 60 * 1000); // 30 min duration
+
+        await calendar.events.insert({
+          calendarId: 'primary',
+          requestBody: {
+            summary: `Entrevista PhD4Moz: ${name}`,
+            description: `Tópico: ${topic || 'Não especificado'}\nEstudante: ${name} (${email})`,
+            start: { dateTime: startTime.toISOString() },
+            end: { dateTime: endTime.toISOString() },
+            attendees: [{ email }],
+            reminders: { useDefault: true }
+          }
+        });
+        console.log('Google Calendar event created');
+      }
+    } catch (calError) {
+      console.error('Error creating Google Calendar event:', calError);
+    }
+
+    // Send email notification if Resend is configured
+    if (resend) {
+      try {
+        const resultSettings = await pool.query("SELECT value FROM settings WHERE key = 'meet_link'");
+        const meetLink = resultSettings.rows[0]?.value || '';
+        
+        const dateFormatted = new Date(scheduled_at).toLocaleString('pt-PT', {
+          day: '2-digit',
+          month: 'long',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit'
+        });
+
+        await resend.emails.send({
+          from: 'PhD4Moz <onboarding@resend.dev>',
+          to: [email],
+          subject: 'Confirmação de Agendamento - PhD4Moz',
+          html: `
+            <div style="font-family: sans-serif; color: #333; max-width: 600px; margin: 0 auto; border: 1px solid #eee; border-radius: 12px; padding: 24px;">
+              <h2 style="color: #047857;">Olá, ${name}!</h2>
+              <p>A sua entrevista de acompanhamento do programa <strong>PhD4Moz</strong> foi agendada com sucesso.</p>
+              
+              <div style="background-color: #f9fafb; padding: 16px; border-radius: 8px; margin: 20px 0;">
+                <p style="margin: 0;"><strong>Data e Hora:</strong> ${dateFormatted}</p>
+                <p style="margin: 8px 0 0 0;"><strong>Link da Reunião (Google Meet):</strong> <a href="${meetLink}" style="color: #059669;">${meetLink}</a></p>
+              </div>
+              
+              <p>Por favor, guarde este link e compareça na hora marcada. Se precisar de alterar o agendamento, entre em contacto connosco.</p>
+              
+              <hr style="border: 0; border-top: 1px solid #eee; margin: 24px 0;" />
+              <p style="font-size: 12px; color: #666;">Este é um e-mail automático do sistema de agendamento PhD4Moz.</p>
+            </div>
+          `
+        });
+        console.log('Email sent successfully to', email);
+      } catch (emailError) {
+        console.error('Error sending email:', emailError);
+      }
+    }
+
+    res.json({ id: interviewId, status: 'Entrevista Marcada' });
   } catch (error) {
     console.error('Error creating interview:', error);
     res.status(500).json({ error: 'Failed to create interview' });
@@ -165,87 +310,18 @@ app.put('/api/interviews/:id', requireAdmin, async (req, res) => {
 });
 
 app.delete('/api/interviews/:id', requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  console.log(`Attempting to delete interview with ID: ${id}`);
   try {
-    await pool.query('DELETE FROM interviews WHERE id = $1', [req.params.id]);
+    const result = await pool.query('DELETE FROM interviews WHERE id = $1', [id]);
+    console.log(`Delete result:`, result.rowCount);
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: 'Interview not found' });
+    }
     res.json({ success: true });
   } catch (error) {
     console.error('Error deleting interview:', error);
     res.status(500).json({ error: 'Failed to delete interview' });
-  }
-});
-
-app.post('/api/interviews/:id/analyze', requireAdmin, async (req, res) => {
-  const { id } = req.params;
-  
-  try {
-    const result = await pool.query('SELECT transcript FROM interviews WHERE id = $1', [id]);
-    const interview = result.rows[0];
-    
-    if (!interview || !interview.transcript) {
-      return res.status(400).json({ error: 'Transcript not found for this interview' });
-    }
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({ error: 'GEMINI_API_KEY is not configured' });
-    }
-
-    const ai = new GoogleGenAI({ apiKey });
-
-    const prompt = `
-      Analise a seguinte transcrição de uma entrevista com um estudante do programa PhD4Moz.
-      Extraia e resuma as seguintes informações de forma clara e concisa:
-      1. Ganhos referidos pelo aluno (O que o aluno sente que ganhou com o programa).
-      2. Principais dificuldades atuais (Quais os desafios que o aluno está a enfrentar).
-      3. Sugestões para o futuro (O que o aluno sugere para melhorar o programa ou a sua experiência).
-
-      Transcrição:
-      ${interview.transcript}
-    `;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.1-pro-preview',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            gains: {
-              type: Type.STRING,
-              description: 'Resumo dos ganhos referidos pelo aluno.'
-            },
-            difficulties: {
-              type: Type.STRING,
-              description: 'Resumo das principais dificuldades atuais.'
-            },
-            suggestions: {
-              type: Type.STRING,
-              description: 'Resumo das sugestões para o futuro.'
-            }
-          },
-          required: ['gains', 'difficulties', 'suggestions']
-        }
-      }
-    });
-
-    const resultText = response.text;
-    if (!resultText) {
-      throw new Error('No response from Gemini');
-    }
-
-    const analysis = JSON.parse(resultText);
-
-    await pool.query(`
-      UPDATE interviews 
-      SET gains = $1, difficulties = $2, suggestions = $3, status = 'Analisada'
-      WHERE id = $4
-    `, [analysis.gains, analysis.difficulties, analysis.suggestions, id]);
-
-    res.json({ success: true, analysis });
-  } catch (error) {
-    console.error('Error analyzing transcript:', error);
-    res.status(500).json({ error: 'Failed to analyze transcript' });
   }
 });
 
